@@ -30,6 +30,10 @@ rules:
   - apiGroups: [""]
     resources: ["namespaces", "resourcequotas", "limitranges"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # ...plus a default-deny NetworkPolicy that isolates each tenant namespace.
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   # KoreDatabase materialises a CloudNativePG Cluster.
   - apiGroups: ["postgresql.cnpg.io"]
     resources: ["clusters"]

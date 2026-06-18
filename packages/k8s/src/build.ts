@@ -6,7 +6,23 @@ import { k8sClients, managedLabels } from "./client";
 // via the registries.yaml mirror (-> NodePort) that install.sh writes.
 export const BUILD_NS = "korepush-system";
 export const REGISTRY_HOST = "registry.korepush-system.svc.cluster.local:5000";
-const BUILDKIT_IMAGE = "moby/buildkit:v0.27.0";
+// Rootless buildkit by default: the build daemon no longer runs as a PRIVILEGED
+// pod, which was a node-root escape for anyone who can trigger a build (every
+// space owner). Rootless needs the host to permit unprivileged user namespaces;
+// on a kernel that forbids them (some hardened/older kernels, or Ubuntu 23.10+'s
+// `kernel.apparmor_restrict_unprivileged_userns=1`), set
+// KOREPUSH_BUILDKIT_PRIVILEGED=1 to fall back to the old privileged daemon
+// without a code change.
+const BUILDKIT_VERSION = "v0.27.0";
+const BUILDKIT_PRIVILEGED = process.env.KOREPUSH_BUILDKIT_PRIVILEGED === "1";
+const BUILDKIT_IMAGE = `moby/buildkit:${BUILDKIT_VERSION}${BUILDKIT_PRIVILEGED ? "" : "-rootless"}`;
+// Rootless buildkitd serves its socket under the uid-1000 runtime dir; the
+// privileged daemon uses /run/buildkit. The socket's DIRECTORY is shared with
+// the build container via an emptyDir so the client can reach the daemon.
+const BUILDKIT_SOCK = BUILDKIT_PRIVILEGED
+  ? "/run/buildkit/buildkitd.sock"
+  : "/run/user/1000/buildkit/buildkitd.sock";
+const BUILDKIT_SOCK_DIR = BUILDKIT_PRIVILEGED ? "/run/buildkit" : "/run/user/1000/buildkit";
 // Build container: buildctl + git + the Railpack CLI (see builder/Dockerfile).
 const BUILDER_IMAGE =
   process.env.KOREPUSH_BUILDER_IMAGE ??
@@ -44,11 +60,11 @@ else
   git clone --depth 1 "$CLONE" /workspace/repo
 fi
 echo "── waiting for buildkitd ──"
-for i in $(seq 1 60); do [ -S /run/buildkit/buildkitd.sock ] && break; sleep 1; done
+for i in $(seq 1 60); do [ -S "$BUILDKIT_SOCK" ] && break; sleep 1; done
 cd /workspace/repo
 if [ -f Dockerfile ]; then
   echo "── Dockerfile detected → building with BuildKit ──"
-  buildctl --addr unix:///run/buildkit/buildkitd.sock build \\
+  buildctl --addr "$BUILDKIT_HOST" build \\
     --frontend dockerfile.v0 \\
     --local context=/workspace/repo \\
     --local dockerfile=/workspace/repo \\
@@ -59,7 +75,7 @@ else
   railpack prepare /workspace/repo \\
     --plan-out /workspace/railpack-plan.json \\
     --info-out /workspace/railpack-info.json
-  buildctl --addr unix:///run/buildkit/buildkitd.sock build \\
+  buildctl --addr "$BUILDKIT_HOST" build \\
     --frontend=gateway.v0 \\
     --opt source=${RAILPACK_FRONTEND} \\
     --local context=/workspace/repo \\
@@ -90,18 +106,49 @@ export async function createBuildJob(input: CreateBuildJobInput) {
 
   // Native sidecar: buildkitd is an initContainer with restartPolicy=Always, so
   // it is auto-terminated once the build container exits and the Job completes.
-  const buildkitd: k8s.V1Container = {
-    name: "buildkitd",
-    image: BUILDKIT_IMAGE,
-    restartPolicy: "Always",
-    command: ["buildkitd", "--addr", "unix:///run/buildkit/buildkitd.sock"],
-    securityContext: { privileged: true },
-    volumeMounts: [{ name: "buildkit", mountPath: "/run/buildkit" }],
-    resources: {
-      requests: { cpu: "100m", memory: "256Mi" },
-      limits: { cpu: "2", memory: "2Gi" },
-    },
+  const buildkitResources = {
+    requests: { cpu: "100m", memory: "256Mi" },
+    limits: { cpu: "2", memory: "2Gi" },
   };
+  const buildkitd: k8s.V1Container = BUILDKIT_PRIVILEGED
+    ? {
+        name: "buildkitd",
+        image: BUILDKIT_IMAGE,
+        restartPolicy: "Always",
+        command: ["buildkitd", "--addr", `unix://${BUILDKIT_SOCK}`],
+        securityContext: { privileged: true },
+        volumeMounts: [{ name: "buildkit", mountPath: BUILDKIT_SOCK_DIR }],
+        resources: buildkitResources,
+      }
+    : {
+        name: "buildkitd",
+        image: BUILDKIT_IMAGE,
+        restartPolicy: "Always",
+        // Pass flags as ARGS, not command: the -rootless image's entrypoint is
+        // `rootlesskit buildkitd`, and overriding command would bypass
+        // rootlesskit and break rootless mode. --oci-worker-no-process-sandbox
+        // is required because we can't use the process sandbox without privilege.
+        args: ["--addr", `unix://${BUILDKIT_SOCK}`, "--oci-worker-no-process-sandbox"],
+        securityContext: {
+          runAsUser: 1000,
+          runAsGroup: 1000,
+          // buildkit's unshare/mount syscalls need seccomp + AppArmor unconfined
+          // (it relies on user namespaces instead of privilege for isolation).
+          seccompProfile: { type: "Unconfined" },
+          appArmorProfile: { type: "Unconfined" },
+        },
+        volumeMounts: [
+          { name: "buildkit", mountPath: BUILDKIT_SOCK_DIR },
+          { name: "buildkit-data", mountPath: "/home/user/.local/share/buildkit" },
+        ],
+        resources: buildkitResources,
+      };
+
+  const volumes: k8s.V1Volume[] = [
+    { name: "buildkit", emptyDir: {} },
+    { name: "workspace", emptyDir: {} },
+  ];
+  if (!BUILDKIT_PRIVILEGED) volumes.push({ name: "buildkit-data", emptyDir: {} });
 
   await batch.createNamespacedJob({
     namespace: BUILD_NS,
@@ -114,6 +161,9 @@ export async function createBuildJob(input: CreateBuildJobInput) {
           metadata: { labels },
           spec: {
             restartPolicy: "Never",
+            // The build pod has no business talking to the Kubernetes API; don't
+            // hand user build code a ServiceAccount token.
+            automountServiceAccountToken: false,
             initContainers: [buildkitd],
             containers: [
               {
@@ -121,6 +171,10 @@ export async function createBuildJob(input: CreateBuildJobInput) {
                 image: BUILDER_IMAGE,
                 command: ["sh", "-c", BUILD_SCRIPT],
                 env: [
+                  // Where the build container reaches the (rootless or privileged)
+                  // buildkitd daemon — tracks BUILDKIT_SOCK above.
+                  { name: "BUILDKIT_SOCK", value: BUILDKIT_SOCK },
+                  { name: "BUILDKIT_HOST", value: `unix://${BUILDKIT_SOCK}` },
                   { name: "REPO_URL", value: input.repoUrl },
                   { name: "GIT_REF", value: input.gitRef },
                   { name: "IMAGE", value: input.image },
@@ -140,7 +194,7 @@ export async function createBuildJob(input: CreateBuildJobInput) {
                     : []),
                 ],
                 volumeMounts: [
-                  { name: "buildkit", mountPath: "/run/buildkit" },
+                  { name: "buildkit", mountPath: BUILDKIT_SOCK_DIR },
                   { name: "workspace", mountPath: "/workspace" },
                 ],
                 resources: {
@@ -149,10 +203,7 @@ export async function createBuildJob(input: CreateBuildJobInput) {
                 },
               },
             ],
-            volumes: [
-              { name: "buildkit", emptyDir: {} },
-              { name: "workspace", emptyDir: {} },
-            ],
+            volumes,
           },
         },
       },
