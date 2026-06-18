@@ -337,3 +337,47 @@ spec:
   selector: { app: registry }
   ports:
     - { name: http, port: 5000, targetPort: 5000 }
+---
+# Build-pod network isolation. Build Jobs run user-controlled code (Dockerfile
+# RUN / Railpack) in korepush-system, next to the control-plane Postgres and the
+# Kubernetes API. This policy selects ONLY build pods (every other korepush-system
+# pod is untouched, since a NetworkPolicy applies only to pods its podSelector
+# matches) and restricts their egress to exactly what a build needs: DNS, the
+# in-cluster registry (image push), and the public internet (git clone + base-
+# image pulls) — but NOT the control-plane Postgres, the API server, other
+# namespaces, or the 169.254.169.254 cloud-metadata endpoint. Build pods also
+# carry no ServiceAccount token (see build.ts), so reaching an internal service
+# would be useless even if they could. k3s enforces this via kube-router.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: korepush-build-isolation
+  namespace: korepush-system
+  labels: { app.kubernetes.io/managed-by: korepush }
+spec:
+  podSelector:
+    matchExpressions:
+      - { key: korepush.io/build, operator: Exists }
+  policyTypes: [Ingress, Egress]
+  ingress: [] # build pods accept no connections (logs are read via the API server)
+  egress:
+    # DNS (CoreDNS in kube-system) — resolve github.com + the registry Service.
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # Push the built image to the in-cluster registry (same namespace). Matched
+    # against the registry pod, which kube-proxy DNATs the ClusterIP to.
+    - to:
+        - podSelector: { matchLabels: { app: registry } }
+      ports:
+        - { protocol: TCP, port: 5000 }
+    # Public internet for `git clone` + base-image pulls, but NOT private ranges
+    # (blocks the control-plane Postgres, the API server, other namespaces and
+    # the cloud-metadata endpoint).
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16]

@@ -44,6 +44,8 @@ spec:
                     limitsCpu: { type: string }
                     limitsMemory: { type: string }
                     pods: { type: string }
+                    requestsStorage: { type: string }
+                    persistentVolumeClaims: { type: string }
             status:
               type: object
               x-kubernetes-preserve-unknown-fields: true

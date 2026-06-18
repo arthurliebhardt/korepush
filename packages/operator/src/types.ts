@@ -118,6 +118,8 @@ export type KoreSpaceSpec = {
     limitsCpu?: string;
     limitsMemory?: string;
     pods?: string;
+    requestsStorage?: string;
+    persistentVolumeClaims?: string;
   };
 };
 
