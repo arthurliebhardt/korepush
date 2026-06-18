@@ -15,6 +15,12 @@ const QUOTA_DEFAULTS = {
   limitsCpu: "4",
   limitsMemory: "8Gi",
   pods: "20",
+  // Cap total persistent storage + PVC count so a tenant can't fill the node's
+  // disk via unbounded local-path volumes (app volumes + database storage). A
+  // single PVC is also bounded by this total. Overridable per space via
+  // KoreSpace.spec.quota; a default Postgres database is 5Gi.
+  requestsStorage: "20Gi",
+  persistentVolumeClaims: "12",
 };
 
 /**
@@ -57,23 +63,42 @@ export async function reconcileSpace(_ns: string, name: string): Promise<void> {
     );
   }
 
-  // ResourceQuota (create-if-missing; the values rarely change).
-  if (!(await core.readNamespacedResourceQuota({ name: "korepush-quota", namespace }).catch(() => null))) {
+  // ResourceQuota. Create with the full hard limits, or — if it predates the
+  // storage caps below — backfill just the storage keys onto the live quota
+  // (merge-patch leaves the cpu/memory/pods limits already in force untouched).
+  const quotaHard: Record<string, string> = {
+    "requests.cpu": q.requestsCpu,
+    "requests.memory": q.requestsMemory,
+    "limits.cpu": q.limitsCpu,
+    "limits.memory": q.limitsMemory,
+    pods: q.pods,
+    "requests.storage": q.requestsStorage,
+    persistentvolumeclaims: q.persistentVolumeClaims,
+  };
+  const existingQuota = await core
+    .readNamespacedResourceQuota({ name: "korepush-quota", namespace })
+    .catch(() => null);
+  if (!existingQuota) {
     await core.createNamespacedResourceQuota({
       namespace,
-      body: {
-        metadata: { name: "korepush-quota", namespace, labels },
-        spec: {
-          hard: {
-            "requests.cpu": q.requestsCpu,
-            "requests.memory": q.requestsMemory,
-            "limits.cpu": q.limitsCpu,
-            "limits.memory": q.limitsMemory,
-            pods: q.pods,
+      body: { metadata: { name: "korepush-quota", namespace, labels }, spec: { hard: quotaHard } },
+    });
+  } else if (existingQuota.spec?.hard?.["requests.storage"] === undefined) {
+    await core.patchNamespacedResourceQuota(
+      {
+        name: "korepush-quota",
+        namespace,
+        body: {
+          spec: {
+            hard: {
+              "requests.storage": q.requestsStorage,
+              persistentvolumeclaims: q.persistentVolumeClaims,
+            },
           },
         },
       },
-    });
+      mergePatch,
+    );
   }
 
   // LimitRange so pods without explicit requests/limits (e.g. CNPG) satisfy the quota.
@@ -102,11 +127,10 @@ export async function reconcileSpace(_ns: string, name: string): Promise<void> {
   // its embedded kube-router controller (stock install — no
   // --disable-network-policy). Create-if-missing, like the quota/limitrange.
   if (!(await net.readNamespacedNetworkPolicy({ name: "korepush-tenant-isolation", namespace }).catch(() => null))) {
-    // The API server's in-cluster ClusterIP is injected into every pod as
-    // KUBERNETES_SERVICE_HOST. CloudNativePG's instance manager (running inside
-    // the database pods) needs it, so re-allow that one address explicitly —
-    // every other internal destination stays blocked by the rule below.
-    const apiHost = process.env.KUBERNETES_SERVICE_HOST;
+    // k3s defaults; override on the operator if the cluster was installed with
+    // custom --cluster-cidr / --service-cidr.
+    const podCidr = process.env.KOREPUSH_POD_CIDR ?? "10.42.0.0/16";
+    const serviceCidr = process.env.KOREPUSH_SERVICE_CIDR ?? "10.43.0.0/16";
     const egress: V1NetworkPolicyEgressRule[] = [
       // DNS (CoreDNS in kube-system).
       {
@@ -123,32 +147,25 @@ export async function reconcileSpace(_ns: string, name: string): Promise<void> {
       },
       // Same namespace (an app reaching its own database / sibling apps).
       { to: [{ podSelector: {} }] },
-    ];
-    if (apiHost) {
-      egress.push({
-        to: [{ ipBlock: { cidr: `${apiHost}/32` } }],
-        ports: [
-          { protocol: "TCP", port: 443 },
-          { protocol: "TCP", port: 6443 },
-        ],
-      });
-    }
-    // The public internet, EXCEPT every private/internal range — this is the
-    // isolation barrier. Blocking the RFC1918 + link-local ranges denies the
-    // pod/service CIDRs (other tenants, the control-plane Postgres, the
-    // registry) and the cloud-metadata endpoint, while still letting hosted
-    // apps make outbound calls. DNS, same-namespace and the API are re-allowed
-    // above (NetworkPolicy rules are additive).
-    egress.push({
-      to: [
-        {
-          ipBlock: {
-            cidr: "0.0.0.0/0",
-            except: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"],
+      // The public internet, EXCEPT the cluster's pod + service CIDRs and the
+      // cloud-metadata endpoint — this is the isolation barrier. Blocking those
+      // two CIDRs denies every in-cluster ClusterIP (kube-proxy DNATs it to a
+      // pod in the pod CIDR) and every direct pod IP: other tenants' databases,
+      // the control-plane Postgres, and the registry. The Kubernetes API stays
+      // reachable because its Service DNATs to the node IP (outside both CIDRs),
+      // so CloudNativePG's instance manager keeps working without an explicit
+      // allow. DNS + same-namespace are re-allowed above (rules are additive).
+      {
+        to: [
+          {
+            ipBlock: {
+              cidr: "0.0.0.0/0",
+              except: [podCidr, serviceCidr, "169.254.0.0/16"],
+            },
           },
-        },
-      ],
-    });
+        ],
+      },
+    ];
 
     await net
       .createNamespacedNetworkPolicy({
